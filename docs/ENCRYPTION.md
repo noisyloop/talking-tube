@@ -33,13 +33,14 @@ Rust; Talking Tube ports that code into `tt-crypto` for DMs.
 |---|---|---|
 | Identity | `identity.rs` | Ed25519 identity, X25519 DH key signed by it |
 | PQXDH | `pqxdh.rs` | 3 or 4 DHs plus ML-KEM-1024, HKDF; AD binds both identities |
-| Double Ratchet | `ratchet.rs` | Out-of-order delivery, skipped-key cap |
+| Double Ratchet | `ratchet.rs` | Out-of-order delivery, skipped-key cap; message keys mix in SPQR ("Triple Ratchet") |
+| SPQR | `spqr.rs` | Post-quantum ratchet: ML-KEM-768 epochs, sent in 256-byte chunks |
 | DM sessions | `session.rs` | Prekey messages until the first reply; several sessions per peer to survive both sides starting at once |
 | Sender keys | `sender_keys.rs` | Per-sender chain + Ed25519 signature, generations |
 | Padding | `padding.rs` | Plaintext padded to 256-byte blocks |
 | Safety numbers | `safety.rs` | 60 digits from SHA-512 of both keys |
 
-Primitives: X25519, ML-KEM-1024 (FIPS 203, RustCrypto `ml-kem`), Ed25519
+Primitives: X25519, ML-KEM-1024 and ML-KEM-768 (FIPS 203, RustCrypto `ml-kem`), Ed25519
 (strict verification), HKDF-SHA256, HMAC-SHA256, AES-256-GCM.
 
 ### PQXDH: the post-quantum handshake
@@ -61,9 +62,7 @@ it to get `SS`.
   X25519 secrets, but not `SS`, so they still can't derive `SK` or any message key.
 * **What it doesn't:** authentication still rests on X25519/Ed25519, so it
   doesn't stop an attacker who has a quantum computer *during* the handshake.
-  The Double Ratchet after the handshake is still classical too: a quantum
-  attacker who recorded the whole conversation can follow the DH ratchet
-  steps after the first. Signal fixes that with SPQR (below).
+  And on its own it can't *heal*: see SPQR below.
 * **KEM prekeys come in two kinds,** both signed by the device key: one-time
   keys (deleted after their first successful use) and a **last-resort** key
   the relay hands out when the one-time ones run out. All KEM prekey ids come
@@ -88,6 +87,60 @@ it to get `SS`.
 * **Upgrading:** an old `store.json` gets KEM prekeys when it's loaded. An
   old client and a new one can't start sessions with each other: the frames
   and bundles changed. Sessions that already exist keep working.
+
+### SPQR: the post-quantum ratchet
+
+After PQXDH, every key in the session descends from `SK`, which a quantum
+attacker who only recorded traffic can't get. So PQXDH alone already keeps
+a passive recorder out. What's missing is **healing**. Suppose the attacker
+gets hold of the session state once, for example from a stolen phone or a
+copied `store.json`. The Double Ratchet normally locks them out again after
+the next round trip, because each turn mixes in a fresh X25519 secret. But
+X25519 secrets can be computed from public keys with a quantum computer, so
+against that attacker the lock-out never happens.
+
+SPQR (`spqr.rs`, after [Signal's SPQR](https://signal.org/docs/specifications/spqr/))
+runs a third ratchet beside the Double Ratchet:
+
+* It moves in **epochs**. In each one, one side makes a fresh ML-KEM-768 key
+  pair and sends `ek`, and the other encapsulates to it and sends `ct`. The
+  shared secret, plus a hash of `ek || ct`, goes into the next epoch's secret.
+  The two sides take turns making the key pair.
+* Each epoch secret gives one hash chain per direction, stepped per message
+  and indexed by `(epoch, n)` in the header, so late and reordered messages work.
+* **Every message key mixes both ratchets** (Signal's "Triple Ratchet"):
+  `mk = HKDF(mk_double_ratchet || mk_spqr)`. To read a message, an attacker
+  needs both halves.
+* **Sparse.** `ek` is 1184 bytes and `ct` is 1088, so they're sent in 256-byte
+  chunks, one per message, repeated round-robin until the other side has all
+  of them. An epoch takes about ten round trips of conversation. A message
+  grows by about 350 bytes of JSON at most.
+* **Nobody sends in an epoch the other side can't compute yet.** The side
+  that sent `ek` moves on as soon as it decapsulates. The side that sent `ct`
+  keeps using the old epoch until a message arrives in the new one, which is
+  the acknowledgement.
+* Chunks are only taken from messages that decrypted, and the SPQR header is
+  part of the authenticated data, so chunks can't be injected or altered.
+
+What it buys: an attacker who steals the state once is locked out after the
+next epoch that uses fresh randomness they never saw, even with a quantum
+computer (tested in `stolen_state_stops_working_after_new_epochs`). Until
+then they can read along, just as with the classical ratchet.
+
+Simplifications compared with Signal's SPQR:
+* **Plain repetition instead of erasure codes.** Lost messages delay an
+  epoch by a few messages instead of hardly at all.
+* **No incremental ML-KEM.** Signal sends the key's header first so the
+  other side can start encapsulating early. We wait for the whole `ek`.
+* **Both sides need traffic.** If only one side talks, the epoch doesn't
+  change (the classical ratchet has the same limitation).
+* **Channels aren't covered.** Sender keys are delivered over these DM
+  sessions, so they get the post-quantum handshake, but a sender-key chain
+  itself doesn't heal: it only changes when the sender rotates it (for
+  example, when someone leaves).
+
+Upgrading: DM sessions from before SPQR are dropped when the store loads.
+The next DM to that person starts a new session automatically.
 
 ### Fixes over Shadow's version
 
@@ -138,8 +191,9 @@ It doesn't see message text, names, channel IDs, member lists or roles.
 
 ## Not done yet
 
-* **SPQR**, Signal's post-quantum ratchet, so that sessions also keep
-  post-quantum protection *after* the handshake (PQXDH is done; see above).
+* **SPQR's extras:** erasure-coded chunks and incremental ML-KEM (see above).
+* **Healing for channels.** Periodic sender-key rotation, or MLS, so a stolen
+  sender key stops working without waiting for someone to leave.
 * **Sealed sender** for DMs, so the relay doesn't learn the sender (Shadow has it).
 * **Header encryption** in the Double Ratchet.
 * **Signed prekey rotation.** One signed prekey is used forever right now.

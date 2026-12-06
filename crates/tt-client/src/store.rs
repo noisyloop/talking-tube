@@ -119,6 +119,7 @@ impl Store {
         let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let mut value: serde_json::Value = serde_json::from_slice(&data).context("parsing store")?;
         upgrade_to_pqxdh(&mut value)?;
+        drop_pre_spqr_sessions(&mut value);
         serde_json::from_value(value).context("parsing store")
     }
 
@@ -171,9 +172,28 @@ fn upgrade_to_pqxdh(store: &mut serde_json::Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sessions from before SPQR have no post-quantum ratchet, and their messages
+/// have headers a current peer can't read. Drop them: the next DM to that
+/// peer fetches fresh prekeys and starts a new session.
+fn drop_pre_spqr_sessions(store: &mut serde_json::Value) {
+    let Some(sessions) = store.get_mut("sessions").and_then(serde_json::Value::as_object_mut) else { return };
+    for list in sessions.values_mut().filter_map(serde_json::Value::as_array_mut) {
+        list.retain(|s| s.get("ratchet").and_then(|r| r.get("pq")).is_some());
+    }
+}
+
 #[cfg(test)]
 mod upgrade_tests {
     use super::*;
+
+    #[test]
+    fn pre_spqr_sessions_are_dropped() {
+        let mut v = serde_json::json!({
+            "sessions": { "k": [ { "ratchet": { "rk": [] } }, { "ratchet": { "pq": {} } } ] }
+        });
+        drop_pre_spqr_sessions(&mut v);
+        assert_eq!(v["sessions"]["k"].as_array().unwrap().len(), 1);
+    }
 
     #[test]
     fn pre_pqxdh_store_gets_kem_prekeys() {

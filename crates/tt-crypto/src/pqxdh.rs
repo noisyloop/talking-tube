@@ -91,7 +91,7 @@ pub fn initiate(me: &DeviceIdentity, bundle: &PreKeyBundle) -> Result<(Key32, Pq
     if let Some(opk) = &bundle.opk {
         dhs.push(keys::dh(&ek_priv, &opk.key)?);
     }
-    let (pq_ct, ss) = keys::kem_encapsulate(&bundle.pqpk.key)?;
+    let (pq_ct, ss) = keys::kem1024::encapsulate(&bundle.pqpk.key)?;
     let sk = kdf(&dhs, &ss, &bundle.pqpk.key, &pq_ct);
     let init = PqxdhInit {
         ek_pub,
@@ -127,7 +127,7 @@ pub fn respond(
     if let Some(opk) = opk {
         dhs.push(keys::dh(&opk.private, &init.ek_pub)?);
     }
-    let ss = keys::kem_decapsulate(&pqpk.private, &init.pq_ct)?;
+    let ss = keys::kem1024::decapsulate(&pqpk.private, &init.pq_ct)?;
     Ok(kdf(&dhs, &ss, &pqpk.public.key, &init.pq_ct))
 }
 
@@ -153,7 +153,7 @@ mod tests {
         for opk in [None, Some(bob.generate_opks(1, 1).remove(0))] {
             let (sk_a, init) = initiate(&alice, &bundle(&bob, &spk, opk.as_ref(), &pqpk)).unwrap();
             assert_eq!(init.pqpk_id, 3);
-            assert_eq!(init.pq_ct.len(), keys::KEM_CIPHERTEXT_LEN);
+            assert_eq!(init.pq_ct.len(), keys::kem1024::CIPHERTEXT_LEN);
             let sk_b = respond(&bob, &spk, opk.as_ref(), &pqpk, &alice.cert, &init).unwrap();
             assert_eq!(sk_a, sk_b);
         }
@@ -184,7 +184,7 @@ mod tests {
 
         // ...or swaps in a KEM key it can decapsulate itself.
         let mut b = bundle(&bob, &spk, None, &pqpk);
-        b.pqpk.key = keys::generate_kem().1;
+        b.pqpk.key = keys::kem1024::generate().1;
         assert_eq!(initiate(&alice, &b).unwrap_err(), CryptoError::BadSignature);
     }
 

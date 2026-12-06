@@ -62,6 +62,9 @@ cargo test -p tt-crypto pqxdh
 - Why can Bob be offline when Alice starts the conversation?
 - The ML-KEM step proves nobody's identity. What does it add, and against
   which attacker? (Hint: someone recording traffic today.)
+- Then read `spqr.rs` and run `cargo test -p tt-crypto spqr`. In
+  `stolen_state_stops_working_after_new_epochs`, why can the attacker keep
+  up for a while, and what exactly locks them out?
 
 ### Lab 4: Watch the ratchet turn
 
@@ -282,9 +285,9 @@ Each of these is a good multi-evening project. Write tests first.
 2. **Zeroize secrets** with the `zeroize` crate. Which structs hold secrets?
 3. **Sealed sender** for DMs. Port the idea from Shadow's
    `transport/sealed_sender.py`. What does the relay stop learning?
-4. **SPQR.** PQXDH protects the handshake; Signal's Sparse Post-Quantum
-   Ratchet keeps that protection for the rest of the conversation. Read the
-   spec and work out where KEM steps would go in `ratchet.rs`.
+4. **Erasure-coded SPQR.** `spqr.rs` repeats chunks round-robin. Replace that
+   with an erasure code (as Signal does) so any 5 of N chunks rebuild `ek`.
+   Write a test that drops half the messages: how many fewer does an epoch take?
 5. **State resync.** Let a member who missed ops ask an admin for a fresh
    `CommunityState`. How do you stop a malicious admin lying about it?
 

@@ -88,6 +88,11 @@ impl Session {
         self.ratchet.can_send()
     }
 
+    /// How many post-quantum (SPQR) epochs this session has been through.
+    pub fn pq_epoch(&self) -> u64 {
+        self.ratchet.pq_epoch()
+    }
+
     pub fn encrypt(&mut self, me: &IdentityCert, plaintext: &[u8]) -> Result<DmCiphertext, CryptoError> {
         let (header, ciphertext) = self.ratchet.encrypt(plaintext, &self.ad)?;
         Ok(match &self.pending_init {

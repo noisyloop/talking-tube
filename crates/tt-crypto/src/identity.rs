@@ -96,7 +96,7 @@ impl DeviceIdentity {
     /// One signed ML-KEM-1024 prekey. The same call makes the last-resort key
     /// and the one-time ones; the client keeps their ids distinct.
     pub fn generate_kem_prekey(&self, id: u32) -> KemPreKey {
-        let (private, key) = keys::generate_kem();
+        let (private, key) = keys::kem1024::generate();
         let signature = self.sign(&[KEM_PREKEY_LABEL, &key].concat());
         KemPreKey { private, public: KemPreKeyPublic { id, key, signature } }
     }
@@ -168,7 +168,7 @@ pub struct KemPreKeyPublic {
 
 impl KemPreKeyPublic {
     pub fn verify(&self, signer: &DeviceKey) -> Result<(), CryptoError> {
-        if self.key.len() != keys::KEM_PUBLIC_LEN {
+        if self.key.len() != keys::kem1024::PUBLIC_LEN {
             return Err(CryptoError::BadKey);
         }
         keys::verify(&signer.0, &[KEM_PREKEY_LABEL, &self.key].concat(), &self.signature)
@@ -212,7 +212,7 @@ mod tests {
     fn swapped_kem_prekey_is_rejected() {
         let id = DeviceIdentity::generate();
         let mut pqpk = id.generate_kem_prekey(1).public;
-        pqpk.key = keys::generate_kem().1;
+        pqpk.key = keys::kem1024::generate().1;
         assert_eq!(pqpk.verify(&id.device_key()), Err(CryptoError::BadSignature));
     }
 

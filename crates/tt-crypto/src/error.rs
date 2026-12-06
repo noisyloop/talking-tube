@@ -18,4 +18,6 @@ pub enum CryptoError {
     UnknownGeneration,
     #[error("bad padding")]
     BadPadding,
+    #[error("malformed post-quantum ratchet chunk")]
+    BadChunk,
 }

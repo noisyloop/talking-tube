@@ -19,7 +19,7 @@ no username or password. A user is an Ed25519 device key. Anyone can run a relay
 | Crate | Purpose |
 |---|---|
 | `tt-core` | IDs, community state + permission rules, message history + disappearing logic. No crypto, no I/O. |
-| `tt-crypto` | PQXDH, Double Ratchet, DM sessions, sender keys, padding, safety numbers |
+| `tt-crypto` | PQXDH, Double Ratchet + SPQR, DM sessions, sender keys, padding, safety numbers |
 | `tt-proto` | Relay frames (`ClientFrame`/`RelayFrame`), encrypted payloads (`DmPayload`), invite links |
 | `tt-plugin` | `Plugin` trait + `Registry` |
 | `tt-relay` | The server (library + `tt-relay` binary) |
@@ -117,7 +117,7 @@ See also [SECURITY.md](SECURITY.md) for the security review.
 
 ## Roadmap ideas
 
-1. Signal's post-quantum ratchet (SPQR). PQXDH is done.
+1. Erasure-coded SPQR chunks; periodic sender-key rotation. (PQXDH and SPQR are done.)
 2. Sealed sender for DMs (port from Shadow).
 3. MLS (`openmls`) for big channels: the relay's ordering is exactly what MLS needs.
 4. State resync and offline joins (an admin-signed snapshot left on the relay).

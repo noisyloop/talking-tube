@@ -18,6 +18,10 @@
 //! * Stored skipped keys are capped in total, not just per step.
 //! * DH outputs are checked for low-order points.
 //!
+//! Combined with [`crate::spqr`] (Signal's "Triple Ratchet"): every message
+//! key mixes a Double Ratchet key with an SPQR key, so healing after a
+//! compromise also works against an attacker with a quantum computer.
+//!
 //! Not done (yet): header encryption, so the relay could see ratchet keys and counters
 //! if it could see this layer. In Talking Tube the whole DM ciphertext
 //! is opaque to the relay anyway, but headers are still unencrypted bytes.
@@ -26,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use tt_core::encoding::hex32;
 
 use crate::keys::{self, Key32};
+use crate::spqr::{PqHeader, Spqr};
 use crate::CryptoError;
 
 /// Most message keys we'll derive ahead in one go.
@@ -33,6 +38,7 @@ pub const MAX_SKIP: u32 = 1000;
 /// Most skipped keys we keep in total, oldest dropped first.
 pub const MAX_STORED_SKIPPED: usize = 2000;
 const ROOT_INFO: &[u8] = b"tt-double-ratchet-root-v1";
+const MESSAGE_KEY_INFO: &[u8] = b"tt-triple-ratchet-mk-v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
@@ -43,6 +49,8 @@ pub struct Header {
     pub pn: u32,
     /// Message number in the current sending chain.
     pub n: u32,
+    /// The post-quantum ratchet's part.
+    pub pq: PqHeader,
 }
 
 impl Header {
@@ -50,6 +58,7 @@ impl Header {
         let mut v = self.dh.to_vec();
         v.extend_from_slice(&self.pn.to_be_bytes());
         v.extend_from_slice(&self.n.to_be_bytes());
+        v.extend_from_slice(&self.pq.encode());
         v
     }
 }
@@ -73,6 +82,7 @@ pub struct RatchetState {
     nr: u32,
     pn: u32,
     skipped: Vec<SkippedKey>,
+    pq: Spqr,
 }
 
 /// KDF_RK: mixes a DH output into the root key. Returns (root key, chain key).
@@ -81,6 +91,14 @@ fn kdf_rk(rk: &Key32, dh_out: &Key32) -> (Key32, Key32) {
     keys::hkdf(rk, dh_out, ROOT_INFO, &mut okm);
     let (a, b) = okm.split_at(32);
     (a.try_into().unwrap(), b.try_into().unwrap())
+}
+
+/// The key a message is actually encrypted with: both ratchets' keys mixed,
+/// so an attacker needs both.
+fn message_key(mk_dr: &Key32, mk_pq: &Key32) -> Key32 {
+    let mut mk = [0u8; 32];
+    keys::hkdf(&[0u8; 32], &[mk_dr.as_slice(), mk_pq].concat(), MESSAGE_KEY_INFO, &mut mk);
+    mk
 }
 
 fn full_ad(ad: &[u8], header: &Header) -> Vec<u8> {
@@ -104,6 +122,7 @@ impl RatchetState {
             nr: 0,
             pn: 0,
             skipped: Vec::new(),
+            pq: Spqr::new(sk, true),
         })
     }
 
@@ -120,6 +139,7 @@ impl RatchetState {
             nr: 0,
             pn: 0,
             skipped: Vec::new(),
+            pq: Spqr::new(sk, false),
         }
     }
 
@@ -127,39 +147,48 @@ impl RatchetState {
         self.cks.is_some()
     }
 
+    /// The newest post-quantum epoch this side knows (see [`crate::spqr`]).
+    pub fn pq_epoch(&self) -> u64 {
+        self.pq.epoch()
+    }
+
     pub fn encrypt(&mut self, plaintext: &[u8], ad: &[u8]) -> Result<(Header, Vec<u8>), CryptoError> {
         let ck = self.cks.ok_or(CryptoError::NoSendingChain)?;
+        let ns = self.ns.checked_add(1).ok_or(CryptoError::TooManySkipped)?;
+        let (pq, mk_pq) = self.pq.next_send()?;
         let (next_ck, mk) = keys::kdf_ck(&ck);
         self.cks = Some(next_ck);
-        let header = Header { dh: self.dhs_pub, pn: self.pn, n: self.ns };
-        self.ns = self.ns.checked_add(1).ok_or(CryptoError::TooManySkipped)?;
-        let ct = keys::aead_encrypt(&mk, plaintext, &full_ad(ad, &header));
+        let header = Header { dh: self.dhs_pub, pn: self.pn, n: self.ns, pq };
+        self.ns = ns;
+        let ct = keys::aead_encrypt(&message_key(&mk, &mk_pq), plaintext, &full_ad(ad, &header));
         Ok((header, ct))
     }
 
     pub fn decrypt(&mut self, header: &Header, ct: &[u8], ad: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let ad = full_ad(ad, header);
 
-        // A late message from a chain we've moved past?
-        if let Some(i) = self.skipped.iter().position(|k| k.dh == header.dh && k.n == header.n) {
-            let pt = keys::aead_decrypt(&self.skipped[i].mk, ct, &ad)?;
-            self.skipped.remove(i);
-            return Ok(pt);
-        }
-
         // Work on a copy; commit only if the message authenticates.
         let mut next = self.clone();
-        if next.dhr != Some(header.dh) {
-            next.skip_until(header.pn)?;
-            next.dh_ratchet(&header.dh)?;
-        }
-        next.skip_until(header.n)?;
-        let ck = next.ckr.ok_or(CryptoError::Decrypt)?;
-        let (next_ck, mk) = keys::kdf_ck(&ck);
-        next.ckr = Some(next_ck);
-        next.nr = next.nr.checked_add(1).ok_or(CryptoError::TooManySkipped)?;
+        let mk_dr = if let Some(i) = next.skipped.iter().position(|k| k.dh == header.dh && k.n == header.n) {
+            // A late message from a chain we've moved past.
+            next.skipped.remove(i).mk
+        } else {
+            if next.dhr != Some(header.dh) {
+                next.skip_until(header.pn)?;
+                next.dh_ratchet(&header.dh)?;
+            }
+            next.skip_until(header.n)?;
+            let ck = next.ckr.ok_or(CryptoError::Decrypt)?;
+            let (next_ck, mk) = keys::kdf_ck(&ck);
+            next.ckr = Some(next_ck);
+            next.nr = next.nr.checked_add(1).ok_or(CryptoError::TooManySkipped)?;
+            mk
+        };
+        let mk_pq = next.pq.recv_key(&header.pq)?;
 
-        let pt = keys::aead_decrypt(&mk, ct, &ad)?;
+        let pt = keys::aead_decrypt(&message_key(&mk_dr, &mk_pq), ct, &ad)?;
+        // Only an authenticated header may move the post-quantum ratchet.
+        next.pq.on_authenticated(&header.pq)?;
         *self = next;
         Ok(pt)
     }
@@ -246,13 +275,36 @@ mod tests {
         let (mut a, mut b) = pair();
         let (h, mut c) = a.encrypt(b"real", b"").unwrap();
         // Attacker sends a message claiming a new ratchet key and a far-ahead counter.
-        let fake = Header { dh: keys::generate_dh().1, pn: 50, n: 50 };
+        let fake = Header { dh: keys::generate_dh().1, pn: 50, n: 50, pq: h.pq.clone() };
         assert!(b.decrypt(&fake, &c, b"").is_err());
         let last = c.len() - 1;
         c[last] ^= 1;
         assert!(b.decrypt(&h, &c, b"").is_err());
         c[last] ^= 1;
         assert_eq!(b.decrypt(&h, &c, b"").unwrap(), b"real");
+    }
+
+    #[test]
+    fn post_quantum_epochs_advance_in_a_conversation() {
+        let (mut a, mut b) = pair();
+        for _ in 0..30 {
+            let (h, c) = a.encrypt(b"ping", b"").unwrap();
+            b.decrypt(&h, &c, b"").unwrap();
+            let (h, c) = b.encrypt(b"pong", b"").unwrap();
+            a.decrypt(&h, &c, b"").unwrap();
+        }
+        assert!(a.pq_epoch() >= 3 && b.pq_epoch() >= 3);
+    }
+
+    #[test]
+    fn tampered_pq_header_fails_and_leaves_the_session_working() {
+        let (mut a, mut b) = pair();
+        let (mut h, c) = a.encrypt(b"x", b"").unwrap();
+        // The SPQR header is authenticated: changing a chunk breaks the tag.
+        h.pq.chunk.as_mut().unwrap().data[0] ^= 1;
+        assert!(b.decrypt(&h, &c, b"").is_err());
+        h.pq.chunk.as_mut().unwrap().data[0] ^= 1;
+        assert_eq!(b.decrypt(&h, &c, b"").unwrap(), b"x");
     }
 
     #[test]

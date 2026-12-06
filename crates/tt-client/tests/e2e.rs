@@ -217,3 +217,31 @@ async fn offline_delivery() {
     bob.with(move |e| e.post_text(Place::Dm(a), "back now", None)).await.unwrap();
     alice.wait(has_text(Place::Dm(b), "back now")).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_quantum_ratchet_advances_over_the_relay() {
+    let url = start_relay().await;
+    let alice = Client::start(&url, "alice").await;
+    let bob = Client::start(&url, "bob").await;
+    let (a, b) = (alice.key().await, bob.key().await);
+
+    // SPQR chunks ride along in every message, and each completed KEM
+    // exchange starts a new epoch: about ten round trips per epoch.
+    for i in 0..25 {
+        let ping = format!("ping {i}");
+        alice.with(move |e| e.post_text(Place::Dm(b), &ping, None)).await.unwrap();
+        bob.wait(move |e| texts(e, Place::Dm(a)).len() > 2 * i).await;
+        let pong = format!("pong {i}");
+        bob.with(move |e| e.post_text(Place::Dm(a), &pong, None)).await.unwrap();
+        alice.wait(move |e| texts(e, Place::Dm(b)).len() > 2 * i + 1).await;
+    }
+    let epoch = |peer| move |e: &mut Engine| e.store.sessions[&peer][0].pq_epoch();
+    let (ea, eb) = (alice.with(epoch(b)).await, bob.with(epoch(a)).await);
+    assert!(ea >= 2 && eb >= 2, "post-quantum epochs: alice {ea}, bob {eb}");
+    let last = texts_of(&bob, a).await;
+    assert_eq!(last.last().map(String::as_str), Some("pong 24"));
+}
+
+async fn texts_of(c: &Client, peer: DeviceKey) -> Vec<String> {
+    c.with(move |e| texts(e, Place::Dm(peer))).await
+}

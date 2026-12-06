@@ -9,7 +9,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tt_core::time::now_ms;
 use tt_core::{CommunityId, DeviceKey};
 use tt_crypto::identity::{IdentityCert, KemPreKeyPublic, OneTimePreKeyPublic, SignedPreKeyPublic};
-use tt_crypto::keys::KEM_PUBLIC_LEN;
+use tt_crypto::keys::kem1024;
 use tt_crypto::PreKeyBundle;
 use tt_proto::{ClientFrame, RelayFrame, MAX_PAYLOAD};
 
@@ -160,7 +160,7 @@ impl Relay {
                     || cert.verify().is_err()
                     || spk.verify(me).is_err()
                     || last_resort_pqpk.verify(me).is_err()
-                    || new_pq_opks.iter().any(|k| k.key.len() != KEM_PUBLIC_LEN || k.signature.len() != 64)
+                    || new_pq_opks.iter().any(|k| k.key.len() != kem1024::PUBLIC_LEN || k.signature.len() != 64)
                 {
                     return s.send(me, error("prekeys not signed by this device"));
                 }

@@ -40,55 +40,76 @@ pub fn dh(private: &Key32, public: &Key32) -> Result<Key32, CryptoError> {
     Ok(shared.to_bytes())
 }
 
-/// Length of an ML-KEM-1024 seed, the form we store decapsulation keys in.
-pub const KEM_SEED_LEN: usize = 64;
-/// Length of an ML-KEM-1024 encapsulation (public) key.
-pub const KEM_PUBLIC_LEN: usize = 1568;
-/// Length of an ML-KEM-1024 ciphertext.
-pub const KEM_CIPHERTEXT_LEN: usize = 1568;
-
-/// A fresh ML-KEM-1024 key pair as (64-byte seed, encapsulation key).
-///
-/// The seed is FIPS 203's `(d, z)`: keeping it instead of the 3168-byte
+/// Length of an ML-KEM seed (any parameter set), the form we store
+/// decapsulation keys in. FIPS 203's `(d, z)`: keeping it instead of the
 /// expanded decapsulation key is what the standard recommends.
-pub fn generate_kem() -> (Vec<u8>, Vec<u8>) {
-    let seed: [u8; KEM_SEED_LEN] = random_bytes();
-    let public = kem_public(&seed).expect("seed has the right length");
-    (seed.to_vec(), public)
+pub const KEM_SEED_LEN: usize = 64;
+
+/// The same four operations for each ML-KEM parameter set we use.
+macro_rules! ml_kem_ops {
+    ($(#[$doc:meta])* $name:ident, $set:ident, $public_len:expr, $ct_len:expr) => {
+        $(#[$doc])*
+        pub mod $name {
+            use super::{random_bytes, Key32, KEM_SEED_LEN};
+            use crate::CryptoError;
+            use ml_kem::$set as p;
+
+            /// Length of an encapsulation (public) key.
+            pub const PUBLIC_LEN: usize = $public_len;
+            /// Length of a ciphertext.
+            pub const CIPHERTEXT_LEN: usize = $ct_len;
+
+            /// A fresh key pair as (64-byte seed, encapsulation key).
+            pub fn generate() -> (Vec<u8>, Vec<u8>) {
+                let seed: [u8; KEM_SEED_LEN] = random_bytes();
+                let public = public(&seed).expect("seed has the right length");
+                (seed.to_vec(), public)
+            }
+
+            fn decapsulation_key(seed: &[u8]) -> Result<p::DecapsulationKey, CryptoError> {
+                let seed = ml_kem::Seed::try_from(seed).map_err(|_| CryptoError::BadKey)?;
+                Ok(p::DecapsulationKey::from_seed(seed))
+            }
+
+            pub fn public(seed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                use ml_kem::KeyExport;
+                Ok(decapsulation_key(seed)?.encapsulation_key().to_bytes().to_vec())
+            }
+
+            /// Encapsulates a fresh shared secret to `public`. Returns (ciphertext, secret).
+            ///
+            /// Rejects keys that fail FIPS 203's input check (coefficients out
+            /// of range), as well as keys of the wrong length.
+            pub fn encapsulate(public: &[u8]) -> Result<(Vec<u8>, Key32), CryptoError> {
+                let key = ml_kem::Key::<p::EncapsulationKey>::try_from(public).map_err(|_| CryptoError::BadKey)?;
+                let ek = p::EncapsulationKey::new(&key).map_err(|_| CryptoError::BadKey)?;
+                let m: [u8; 32] = random_bytes();
+                let (ct, ss) = ek.encapsulate_deterministic(&m.into());
+                Ok((ct.to_vec(), ss.into()))
+            }
+
+            /// Recovers the shared secret from a ciphertext.
+            ///
+            /// ML-KEM uses implicit rejection: a tampered ciphertext doesn't
+            /// fail here, it yields an unrelated secret, and the first AEAD
+            /// decryption fails instead.
+            pub fn decapsulate(seed: &[u8], ciphertext: &[u8]) -> Result<Key32, CryptoError> {
+                use ml_kem::Decapsulate;
+                let ct = p::Ciphertext::try_from(ciphertext).map_err(|_| CryptoError::BadKey)?;
+                Ok(decapsulation_key(seed)?.decapsulate(&ct).into())
+            }
+        }
+    };
 }
 
-fn kem_decapsulation_key(seed: &[u8]) -> Result<ml_kem::ml_kem_1024::DecapsulationKey, CryptoError> {
-    let seed = ml_kem::Seed::try_from(seed).map_err(|_| CryptoError::BadKey)?;
-    Ok(ml_kem::ml_kem_1024::DecapsulationKey::from_seed(seed))
-}
-
-pub fn kem_public(seed: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    use ml_kem::KeyExport;
-    Ok(kem_decapsulation_key(seed)?.encapsulation_key().to_bytes().to_vec())
-}
-
-/// Encapsulates a fresh shared secret to `public`. Returns (ciphertext, secret).
-///
-/// Rejects keys that fail FIPS 203's input check (coefficients out of range),
-/// as well as keys of the wrong length.
-pub fn kem_encapsulate(public: &[u8]) -> Result<(Vec<u8>, Key32), CryptoError> {
-    let key = ml_kem::Key::<ml_kem::ml_kem_1024::EncapsulationKey>::try_from(public)
-        .map_err(|_| CryptoError::BadKey)?;
-    let ek = ml_kem::ml_kem_1024::EncapsulationKey::new(&key).map_err(|_| CryptoError::BadKey)?;
-    let m: [u8; 32] = random_bytes();
-    let (ct, ss) = ek.encapsulate_deterministic(&m.into());
-    Ok((ct.to_vec(), ss.into()))
-}
-
-/// Recovers the shared secret from a ciphertext.
-///
-/// ML-KEM uses implicit rejection: a tampered ciphertext doesn't fail here,
-/// it yields an unrelated secret, and the first AEAD decryption fails instead.
-pub fn kem_decapsulate(seed: &[u8], ciphertext: &[u8]) -> Result<Key32, CryptoError> {
-    use ml_kem::Decapsulate;
-    let ct = ml_kem::ml_kem_1024::Ciphertext::try_from(ciphertext).map_err(|_| CryptoError::BadKey)?;
-    Ok(kem_decapsulation_key(seed)?.decapsulate(&ct).into())
-}
+ml_kem_ops!(
+    /// ML-KEM-1024, for PQXDH prekeys (as in Signal's spec).
+    kem1024, ml_kem_1024, 1568, 1568
+);
+ml_kem_ops!(
+    /// ML-KEM-768, for the SPQR ratchet (as in Signal's SPQR).
+    kem768, ml_kem_768, 1184, 1088
+);
 
 pub fn sha256(data: &[u8]) -> Key32 {
     use sha2::Digest;
