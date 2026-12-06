@@ -1,6 +1,6 @@
 [package]
 name = "tt-crypto"
-description = "Signal-protocol encryption (X3DH + Double Ratchet) for DMs and sender keys for channels."
+description = "Signal-protocol encryption (PQXDH + Double Ratchet) for DMs and sender keys for channels."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,6 +16,7 @@ hkdf.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 rand_core.workspace = true
+ml-kem.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

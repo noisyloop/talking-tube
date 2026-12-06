@@ -8,13 +8,16 @@ use std::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 use tt_core::time::now_ms;
 use tt_core::{CommunityId, DeviceKey};
-use tt_crypto::identity::{IdentityCert, OneTimePreKeyPublic, SignedPreKeyPublic};
+use tt_crypto::identity::{IdentityCert, KemPreKeyPublic, OneTimePreKeyPublic, SignedPreKeyPublic};
+use tt_crypto::keys::KEM_PUBLIC_LEN;
 use tt_crypto::PreKeyBundle;
 use tt_proto::{ClientFrame, RelayFrame, MAX_PAYLOAD};
 
 use crate::Config;
 
 const MAX_OPKS: usize = 500;
+/// KEM prekeys are ~1.6 KB each, so keep fewer.
+const MAX_PQ_OPKS: usize = 200;
 const OPKS_LOW: usize = 10;
 const MAX_MAILBOX: usize = 10_000;
 const MAX_LOG: usize = 50_000;
@@ -29,6 +32,8 @@ struct Prekeys {
     cert: IdentityCert,
     spk: SignedPreKeyPublic,
     opks: VecDeque<OneTimePreKeyPublic>,
+    last_resort_pqpk: KemPreKeyPublic,
+    pq_opks: VecDeque<KemPreKeyPublic>,
 }
 
 struct StoredDm {
@@ -103,8 +108,9 @@ impl Relay {
                 }
             }
         }
-        let opks_remaining = s.prekeys.get(&device).map_or(0, |p| p.opks.len());
-        let _ = tx.send(RelayFrame::AuthOk { opks_remaining });
+        let (opks_remaining, pq_opks_remaining) =
+            s.prekeys.get(&device).map_or((0, 0), |p| (p.opks.len(), p.pq_opks.len()));
+        let _ = tx.send(RelayFrame::AuthOk { opks_remaining, pq_opks_remaining });
         let now = now_ms();
         if let Some(mailbox) = s.mailboxes.get(&device) {
             for (id, dm) in mailbox.iter().filter(|(_, d)| d.delete_at > now) {
@@ -144,36 +150,61 @@ impl Relay {
         match frame {
             ClientFrame::Auth { .. } => s.send(me, error("already logged in")),
 
-            ClientFrame::PublishPrekeys { cert, spk, new_opks } => {
+            ClientFrame::PublishPrekeys { cert, spk, new_opks, last_resort_pqpk, new_pq_opks } => {
                 // Only accept keys that are really signed by this device.
-                if cert.device != *me || cert.verify().is_err() || spk.verify(me).is_err() {
+                // One-time KEM prekeys just get a size check: only this device
+                // can upload them, clients verify every bundle anyway, and a bad
+                // one would only break this device's own sessions. Verifying
+                // dozens of signatures here would hold the lock for no gain.
+                if cert.device != *me
+                    || cert.verify().is_err()
+                    || spk.verify(me).is_err()
+                    || last_resort_pqpk.verify(me).is_err()
+                    || new_pq_opks.iter().any(|k| k.key.len() != KEM_PUBLIC_LEN || k.signature.len() != 64)
+                {
                     return s.send(me, error("prekeys not signed by this device"));
                 }
                 let entry = s.prekeys.entry(*me).or_insert_with(|| Prekeys {
                     cert: cert.clone(),
                     spk: spk.clone(),
                     opks: VecDeque::new(),
+                    last_resort_pqpk: last_resort_pqpk.clone(),
+                    pq_opks: VecDeque::new(),
                 });
                 entry.cert = cert;
                 entry.spk = spk;
+                entry.last_resort_pqpk = last_resort_pqpk;
                 entry.opks.extend(new_opks);
                 while entry.opks.len() > MAX_OPKS {
                     entry.opks.pop_front();
                 }
+                entry.pq_opks.extend(new_pq_opks);
+                while entry.pq_opks.len() > MAX_PQ_OPKS {
+                    entry.pq_opks.pop_front();
+                }
+                let stored = RelayFrame::PrekeysStored {
+                    opks_remaining: entry.opks.len(),
+                    pq_opks_remaining: entry.pq_opks.len(),
+                };
+                s.send(me, stored);
             }
 
             ClientFrame::FetchPrekeys { device } => {
                 let (bundle, low) = match s.prekeys.get_mut(&device) {
                     Some(p) => {
-                        let opk = p.opks.pop_front(); // each one-time key goes out once
-                        let low = (p.opks.len() < OPKS_LOW).then_some(p.opks.len());
-                        (Some(PreKeyBundle { cert: p.cert.clone(), spk: p.spk.clone(), opk }), low)
+                        // Each one-time key goes out once. With no one-time KEM
+                        // key left, the last-resort one is reused.
+                        let opk = p.opks.pop_front();
+                        let pqpk = p.pq_opks.pop_front().unwrap_or_else(|| p.last_resort_pqpk.clone());
+                        let low = (p.opks.len() < OPKS_LOW || p.pq_opks.len() < OPKS_LOW)
+                            .then_some((p.opks.len(), p.pq_opks.len()));
+                        (Some(PreKeyBundle { cert: p.cert.clone(), spk: p.spk.clone(), opk, pqpk }), low)
                     }
                     None => (None, None),
                 };
                 s.send(me, RelayFrame::Prekeys { device, bundle });
-                if let Some(remaining) = low {
-                    s.send(&device, RelayFrame::PrekeysLow { remaining });
+                if let Some((remaining, pq_remaining)) = low {
+                    s.send(&device, RelayFrame::PrekeysLow { remaining, pq_remaining });
                 }
             }
 

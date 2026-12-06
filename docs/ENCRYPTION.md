@@ -23,7 +23,7 @@ Rust; Talking Tube ports that code into `tt-crypto` for DMs.
 
 | Option | What it gives | License | Notes |
 |---|---|---|---|
-| **Shadow's code, ported** (used) | X3DH + Double Ratchet | MIT (yours) | Readable; not audited |
+| **Shadow's code, ported** (used) | X3DH + Double Ratchet, since upgraded to PQXDH | MIT (yours) | Readable; not audited |
 | `vodozemac` (Matrix) | Olm (Double Ratchet) + Megolm (sender keys) | Apache-2.0 | Audited; not Signal-wire-compatible |
 | `openmls` | MLS (RFC 9420) | MIT | For big channels later |
 
@@ -32,15 +32,62 @@ Rust; Talking Tube ports that code into `tt-crypto` for DMs.
 | Piece | Where | Notes |
 |---|---|---|
 | Identity | `identity.rs` | Ed25519 identity, X25519 DH key signed by it |
-| X3DH | `x3dh.rs` | 3 or 4 DHs, HKDF; AD binds both identities |
+| PQXDH | `pqxdh.rs` | 3 or 4 DHs plus ML-KEM-1024, HKDF; AD binds both identities |
 | Double Ratchet | `ratchet.rs` | Out-of-order delivery, skipped-key cap |
 | DM sessions | `session.rs` | Prekey messages until the first reply; several sessions per peer to survive both sides starting at once |
 | Sender keys | `sender_keys.rs` | Per-sender chain + Ed25519 signature, generations |
 | Padding | `padding.rs` | Plaintext padded to 256-byte blocks |
 | Safety numbers | `safety.rs` | 60 digits from SHA-512 of both keys |
 
-Primitives: X25519, Ed25519 (strict verification), HKDF-SHA256,
-HMAC-SHA256, AES-256-GCM.
+Primitives: X25519, ML-KEM-1024 (FIPS 203, RustCrypto `ml-kem`), Ed25519
+(strict verification), HKDF-SHA256, HMAC-SHA256, AES-256-GCM.
+
+### PQXDH: the post-quantum handshake
+
+Follows [Signal's PQXDH spec](https://signal.org/docs/specifications/pqxdh/).
+Bob's prekey bundle now also carries a signed **ML-KEM-1024 prekey**. Alice
+encapsulates to it, gets a shared secret `SS` and a ciphertext `CT`, and
+feeds `SS` into the same HKDF as the X25519 outputs:
+
+```text
+SK = HKDF(F || DH1 || DH2 || DH3 [|| DH4] || SS)
+```
+
+`CT` travels in every prekey message until Bob replies, and Bob decapsulates
+it to get `SS`.
+
+* **What it protects against:** "harvest now, decrypt later". Someone who
+  records today's traffic and later gets a quantum computer can recover the
+  X25519 secrets, but not `SS`, so they still can't derive `SK` or any message key.
+* **What it doesn't:** authentication still rests on X25519/Ed25519, so it
+  doesn't stop an attacker who has a quantum computer *during* the handshake.
+  The Double Ratchet after the handshake is still classical too: a quantum
+  attacker who recorded the whole conversation can follow the DH ratchet
+  steps after the first. Signal fixes that with SPQR (below).
+* **KEM prekeys come in two kinds,** both signed by the device key: one-time
+  keys (deleted after their first successful use) and a **last-resort** key
+  the relay hands out when the one-time ones run out. All KEM prekey ids come
+  from one counter, so the two kinds never share an id.
+* **ML-KEM-1024, not 768,** to match the spec and Signal. Public key and
+  ciphertext are 1568 bytes each. That's why the client uploads 25 one-time
+  KEM prekeys at a time instead of 50, and the relay keeps at most 200.
+* **Signatures are domain-separated.** KEM prekeys are signed under their own
+  label, which names the KEM, so a signature on an X25519 prekey can't be
+  passed off as one on a KEM key, or the other way around. The spec requires this.
+* **Downgrade:** the bundle *must* contain a KEM prekey. There's no fallback
+  to plain X3DH, so a malicious relay can't strip it.
+* **One addition to the spec:** the HKDF `info` also includes
+  `SHA-256(PQPK || CT)`. That way the session key is tied to the exact KEM
+  key and ciphertext without relying on ML-KEM's binding properties, which
+  the published analyses of PQXDH flagged as subtle.
+* **Implicit rejection:** a tampered `CT` doesn't fail decapsulation. It
+  produces an unrelated secret, and the first AEAD decryption fails instead,
+  before any one-time prekey is deleted.
+* **ML-KEM private keys** are stored as their 64-byte FIPS 203 seed, not the
+  3168-byte expanded form.
+* **Upgrading:** an old `store.json` gets KEM prekeys when it's loaded. An
+  old client and a new one can't start sessions with each other: the frames
+  and bundles changed. Sessions that already exist keep working.
 
 ### Fixes over Shadow's version
 
@@ -91,8 +138,8 @@ It doesn't see message text, names, channel IDs, member lists or roles.
 
 ## Not done yet
 
-* **PQXDH**, post-quantum X3DH (adds an ML-KEM prekey), as current Signal uses.
-  Signal's post-quantum ratchet (SPQR) after that.
+* **SPQR**, Signal's post-quantum ratchet, so that sessions also keep
+  post-quantum protection *after* the handshake (PQXDH is done; see above).
 * **Sealed sender** for DMs, so the relay doesn't learn the sender (Shadow has it).
 * **Header encryption** in the Double Ratchet.
 * **Signed prekey rotation.** One signed prekey is used forever right now.

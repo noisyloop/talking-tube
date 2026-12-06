@@ -38,6 +38,10 @@ use crate::store::{InviteRecord, LocalCommunity, PendingJoin, Store};
 
 const OPK_BATCH: u32 = 50;
 const OPK_LOW: usize = 20;
+/// One-time ML-KEM prekeys are ~1.6 KB public, so upload fewer at a time
+/// (the relay caps a frame at 256 KB). The last-resort key covers any gap.
+const PQ_OPK_BATCH: u32 = 25;
+const PQ_OPK_LOW: usize = 10;
 const MAX_SESSIONS_PER_PEER: usize = 5;
 /// How long the stream waits for a missing sender key before skipping the message.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -93,6 +97,8 @@ pub struct Engine {
     pub view: Option<Place>,
     pub relay_url: Option<String>,
     online: bool,
+    /// The relay has confirmed our prekeys on this connection.
+    prekeys_stored: bool,
     dirty: bool,
 }
 
@@ -119,6 +125,7 @@ impl Engine {
             view: None,
             relay_url: None,
             online: false,
+            prekeys_stored: false,
             dirty: false,
         }
     }
@@ -137,6 +144,11 @@ impl Engine {
 
     pub fn is_online(&self) -> bool {
         self.online
+    }
+
+    /// Whether the relay has confirmed our prekeys, so others can reach us.
+    pub fn prekeys_stored(&self) -> bool {
+        self.prekeys_stored
     }
 
     pub fn take_outgoing(&mut self) -> Vec<ClientFrame> {
@@ -176,12 +188,14 @@ impl Engine {
     pub fn on_connected(&mut self, url: &str) {
         self.relay_url = Some(normalize_url(url));
         self.online = false;
+        self.prekeys_stored = false;
         // Anything buffered is re-sent by the relay when we resubscribe.
         self.stream.clear();
     }
 
     pub fn on_disconnected(&mut self) {
         self.online = false;
+        self.prekeys_stored = false;
         self.out.clear();
     }
 
@@ -200,9 +214,9 @@ impl Engine {
                 let signature = self.store.identity.sign(&auth_message(&dialed, &nonce));
                 self.out.push(ClientFrame::Auth { device: self.me(), signature });
             }
-            RelayFrame::AuthOk { opks_remaining } => {
+            RelayFrame::AuthOk { opks_remaining, pq_opks_remaining } => {
                 self.online = true;
-                self.publish_prekeys(opks_remaining < OPK_LOW);
+                self.publish_prekeys(opks_remaining < OPK_LOW, pq_opks_remaining < PQ_OPK_LOW);
                 let subs: Vec<_> =
                     self.store.communities.iter().map(|(id, c)| (*id, c.cursor)).collect();
                 for (community, since) in subs {
@@ -214,7 +228,10 @@ impl Engine {
                 }
                 self.info("connected");
             }
-            RelayFrame::PrekeysLow { .. } => self.publish_prekeys(true),
+            RelayFrame::PrekeysStored { .. } => self.prekeys_stored = true,
+            RelayFrame::PrekeysLow { remaining, pq_remaining } => {
+                self.publish_prekeys(remaining < OPK_LOW, pq_remaining < PQ_OPK_LOW)
+            }
             RelayFrame::Prekeys { device, bundle } => self.on_prekeys(device, bundle),
             RelayFrame::Dm { id, from, payload, sent_at } => {
                 // Ack first: even a message we can't read shouldn't be redelivered forever.
@@ -238,8 +255,22 @@ impl Engine {
         }
     }
 
-    fn publish_prekeys(&mut self, generate_more: bool) {
-        if generate_more {
+    fn publish_prekeys(&mut self, more_opks: bool, more_pq_opks: bool) {
+        if more_pq_opks {
+            let start = self.store.next_pq_id;
+            for k in self.store.identity.generate_kem_prekeys(start, PQ_OPK_BATCH) {
+                self.store.pq_opks.insert(k.public.id, k);
+            }
+            self.store.next_pq_id += PQ_OPK_BATCH;
+        }
+        let new_pq_opks = self
+            .store
+            .pq_opks
+            .range(self.store.published_pq_id..)
+            .map(|(_, k)| k.public.clone())
+            .collect();
+        self.store.published_pq_id = self.store.next_pq_id;
+        if more_opks {
             let start = self.store.next_opk_id;
             for opk in self.store.identity.generate_opks(start, OPK_BATCH) {
                 self.store.opks.insert(opk.public.id, opk);
@@ -257,7 +288,10 @@ impl Engine {
             cert: self.store.identity.cert.clone(),
             spk: self.store.spk.public.clone(),
             new_opks,
+            last_resort_pqpk: self.store.last_resort_pqpk.public.clone(),
+            new_pq_opks,
         });
+        self.dirty = true;
     }
 
     // ───────────────────────── DMs ─────────────────────────
@@ -344,12 +378,19 @@ impl Engine {
                         ),
                         None => None,
                     };
-                    let mut s = Session::respond(&store.identity, &store.spk, opk.as_ref(), &sender, &init)?;
+                    let pqpk = match store.pq_opks.get(&init.pqpk_id) {
+                        Some(k) => k.clone(),
+                        None if init.pqpk_id == store.last_resort_pqpk.public.id => store.last_resort_pqpk.clone(),
+                        None => bail!("one-time post-quantum prekey already used"),
+                    };
+                    let mut s =
+                        Session::respond(&store.identity, &store.spk, opk.as_ref(), &pqpk, &sender, &init)?;
                     let pt = s.decrypt(&header, &ciphertext)?;
-                    // Only now is it safe to burn the one-time prekey.
+                    // Only now is it safe to burn the one-time prekeys.
                     if let Some(id) = init.opk_id {
                         store.opks.remove(&id);
                     }
+                    store.pq_opks.remove(&init.pqpk_id);
                     if sessions.first().is_some_and(|old| old.peer.dh_pub != sender.dh_pub) {
                         warning = Some("their identity DH key changed; compare safety numbers");
                     }

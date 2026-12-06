@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tt_core::{ChannelId, CommunityId, CommunityState, DeviceKey, History};
-use tt_crypto::{DeviceIdentity, OneTimePreKey, OwnSenderKey, PeerSenderKey, Session, SignedPreKey};
+use tt_crypto::{DeviceIdentity, KemPreKey, OneTimePreKey, OwnSenderKey, PeerSenderKey, Session, SignedPreKey};
 
 /// Creates `dir` (and parents) readable only by the owner (0700 on Unix).
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -33,6 +33,14 @@ pub struct Store {
     pub next_opk_id: u32,
     /// One-time prekeys with an id below this have been uploaded.
     pub published_opk_id: u32,
+    /// ML-KEM prekey the relay hands out when the one-time ones run out.
+    pub last_resort_pqpk: KemPreKey,
+    /// One-time ML-KEM prekeys. Their ids never collide with the last-resort
+    /// key's: all KEM prekey ids come from `next_pq_id`.
+    pub pq_opks: BTreeMap<u32, KemPreKey>,
+    pub next_pq_id: u32,
+    /// One-time KEM prekeys with an id below this have been uploaded.
+    pub published_pq_id: u32,
     /// Several sessions per peer can exist (both sides started one at once);
     /// the first is the one we send with.
     pub sessions: BTreeMap<DeviceKey, Vec<Session>>,
@@ -83,6 +91,7 @@ impl Store {
     pub fn new(display_name: &str) -> Self {
         let identity = DeviceIdentity::generate();
         let spk = identity.generate_spk(1);
+        let last_resort_pqpk = identity.generate_kem_prekey(1);
         Self {
             identity,
             display_name: display_name.to_string(),
@@ -90,6 +99,10 @@ impl Store {
             opks: BTreeMap::new(),
             next_opk_id: 1,
             published_opk_id: 1,
+            last_resort_pqpk,
+            pq_opks: BTreeMap::new(),
+            next_pq_id: 2,
+            published_pq_id: 2,
             sessions: BTreeMap::new(),
             contacts: BTreeMap::new(),
             dms: BTreeMap::new(),
@@ -104,7 +117,9 @@ impl Store {
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        serde_json::from_slice(&data).context("parsing store")
+        let mut value: serde_json::Value = serde_json::from_slice(&data).context("parsing store")?;
+        upgrade_to_pqxdh(&mut value)?;
+        serde_json::from_value(value).context("parsing store")
     }
 
     /// Writes to a temp file and renames, so a crash can't leave half a file.
@@ -128,6 +143,50 @@ impl Store {
         file.sync_all()?;
         std::fs::rename(&tmp, path)?;
         Ok(())
+    }
+}
+
+/// Stores written before PQXDH have no KEM prekeys: add them. Sessions still
+/// waiting for a first reply carry an X3DH handshake no PQXDH peer accepts,
+/// so drop that; those peers will need to message us (or we them) afresh.
+fn upgrade_to_pqxdh(store: &mut serde_json::Value) -> anyhow::Result<()> {
+    use serde_json::{json, Value};
+    let Some(obj) = store.as_object_mut() else { return Ok(()) };
+    if obj.contains_key("last_resort_pqpk") {
+        return Ok(());
+    }
+    let identity: DeviceIdentity =
+        serde_json::from_value(obj.get("identity").cloned().unwrap_or(Value::Null)).context("parsing store")?;
+    obj.insert("last_resort_pqpk".into(), serde_json::to_value(identity.generate_kem_prekey(1))?);
+    obj.insert("pq_opks".into(), json!({}));
+    obj.insert("next_pq_id".into(), json!(2));
+    obj.insert("published_pq_id".into(), json!(2));
+    if let Some(sessions) = obj.get_mut("sessions").and_then(Value::as_object_mut) {
+        for session in sessions.values_mut().filter_map(Value::as_array_mut).flatten() {
+            if let Some(s) = session.as_object_mut() {
+                s.insert("pending_init".into(), Value::Null);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn pre_pqxdh_store_gets_kem_prekeys() {
+        let mut old = serde_json::to_value(Store::new("old")).unwrap();
+        let o = old.as_object_mut().unwrap();
+        for k in ["last_resort_pqpk", "pq_opks", "next_pq_id", "published_pq_id"] {
+            o.remove(k);
+        }
+        upgrade_to_pqxdh(&mut old).unwrap();
+        let store: Store = serde_json::from_value(old).unwrap();
+        assert_eq!(store.last_resort_pqpk.public.id, 1);
+        assert_eq!(store.next_pq_id, 2);
+        store.last_resort_pqpk.public.verify(&store.me()).unwrap();
     }
 }
 

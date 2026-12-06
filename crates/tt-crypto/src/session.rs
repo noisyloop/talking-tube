@@ -1,17 +1,17 @@
-//! A DM session: X3DH to start, Double Ratchet after.
+//! A DM session: PQXDH to start, Double Ratchet after.
 //!
 //! Until the initiator hears back, every message it sends is a
-//! [`DmCiphertext::PreKey`] carrying the X3DH info, so the responder can set
+//! [`DmCiphertext::PreKey`] carrying the PQXDH info, so the responder can set
 //! up the session from whichever message arrives first (Signal does the same).
 
 use serde::{Deserialize, Serialize};
 use tt_core::encoding::b64;
 use tt_core::DeviceKey;
 
-use crate::identity::{DeviceIdentity, IdentityCert, OneTimePreKey, PreKeyBundle, SignedPreKey};
+use crate::identity::{DeviceIdentity, IdentityCert, KemPreKey, OneTimePreKey, PreKeyBundle, SignedPreKey};
 use crate::keys::Key32;
 use crate::ratchet::{Header, RatchetState};
-use crate::x3dh::{self, X3dhInit};
+use crate::pqxdh::{self, PqxdhInit};
 use crate::CryptoError;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -19,7 +19,7 @@ use crate::CryptoError;
 pub enum DmCiphertext {
     PreKey {
         sender: IdentityCert,
-        init: X3dhInit,
+        init: PqxdhInit,
         header: Header,
         #[serde(with = "b64")]
         ciphertext: Vec<u8>,
@@ -37,19 +37,19 @@ pub struct Session {
     ratchet: RatchetState,
     ad: Vec<u8>,
     /// Set on the initiator until the first reply arrives.
-    pending_init: Option<X3dhInit>,
-    /// Set on the responder: which X3DH message created this session.
+    pending_init: Option<PqxdhInit>,
+    /// Set on the responder: which PQXDH message created this session.
     responder_ek: Option<Key32>,
 }
 
 impl Session {
     /// Starts a session with the owner of `bundle`.
     pub fn initiate(me: &DeviceIdentity, bundle: &PreKeyBundle) -> Result<Self, CryptoError> {
-        let (sk, init) = x3dh::initiate(me, bundle)?;
+        let (sk, init) = pqxdh::initiate(me, bundle)?;
         Ok(Self {
             peer: bundle.cert.clone(),
             ratchet: RatchetState::init_initiator(&sk, &bundle.spk.key)?,
-            ad: x3dh::associated_data(&me.cert, &bundle.cert),
+            ad: pqxdh::associated_data(&me.cert, &bundle.cert),
             pending_init: Some(init),
             responder_ek: None,
         })
@@ -61,14 +61,15 @@ impl Session {
         me: &DeviceIdentity,
         spk: &SignedPreKey,
         opk: Option<&OneTimePreKey>,
+        pqpk: &KemPreKey,
         sender: &IdentityCert,
-        init: &X3dhInit,
+        init: &PqxdhInit,
     ) -> Result<Self, CryptoError> {
-        let sk = x3dh::respond(me, spk, opk, sender, init)?;
+        let sk = pqxdh::respond(me, spk, opk, pqpk, sender, init)?;
         Ok(Self {
             peer: sender.clone(),
             ratchet: RatchetState::init_responder(&sk, &spk.private),
-            ad: x3dh::associated_data(sender, &me.cert),
+            ad: pqxdh::associated_data(sender, &me.cert),
             pending_init: None,
             responder_ek: Some(init.ek_pub),
         })
@@ -78,7 +79,7 @@ impl Session {
         self.peer.device
     }
 
-    /// Was this session created by the X3DH message with this ephemeral key?
+    /// Was this session created by the PQXDH message with this ephemeral key?
     pub fn created_by(&self, ek_pub: &Key32) -> bool {
         self.responder_ek.as_ref() == Some(ek_pub)
     }
@@ -102,7 +103,7 @@ impl Session {
 
     pub fn decrypt(&mut self, header: &Header, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let pt = self.ratchet.decrypt(header, ciphertext, &self.ad)?;
-        // They answered, so they have the session: stop resending X3DH info.
+        // They answered, so they have the session: stop resending PQXDH info.
         self.pending_init = None;
         Ok(pt)
     }
@@ -125,8 +126,13 @@ mod tests {
         let bob = DeviceIdentity::generate();
         let spk = bob.generate_spk(1);
         let opk = bob.generate_opks(1, 1).remove(0);
-        let bundle =
-            PreKeyBundle { cert: bob.cert.clone(), spk: spk.public.clone(), opk: Some(opk.public.clone()) };
+        let pqpk = bob.generate_kem_prekey(2);
+        let bundle = PreKeyBundle {
+            cert: bob.cert.clone(),
+            spk: spk.public.clone(),
+            opk: Some(opk.public.clone()),
+            pqpk: pqpk.public.clone(),
+        };
 
         let mut a = Session::initiate(&alice, &bundle).unwrap();
         let first = a.encrypt(&alice.cert, b"hi bob").unwrap();
@@ -134,7 +140,7 @@ mod tests {
 
         let DmCiphertext::PreKey { sender, init, .. } = &first else { panic!("expected prekey message") };
         assert_eq!(sender.device, alice.device_key());
-        let mut b = Session::respond(&bob, &spk, Some(&opk), sender, init).unwrap();
+        let mut b = Session::respond(&bob, &spk, Some(&opk), &pqpk, sender, init).unwrap();
         let (h, c) = open(&first);
         assert_eq!(b.decrypt(h, c).unwrap(), b"hi bob");
         let (h, c) = open(&second);
@@ -153,13 +159,15 @@ mod tests {
         let alice = DeviceIdentity::generate();
         let bob = DeviceIdentity::generate();
         let spk = bob.generate_spk(1);
-        let bundle = PreKeyBundle { cert: bob.cert.clone(), spk: spk.public.clone(), opk: None };
+        let pqpk = bob.generate_kem_prekey(1);
+        let bundle =
+            PreKeyBundle { cert: bob.cert.clone(), spk: spk.public.clone(), opk: None, pqpk: pqpk.public.clone() };
         let mut a = Session::initiate(&alice, &bundle).unwrap();
         let ct = a.encrypt(&alice.cert, b"json").unwrap();
         let json = serde_json::to_string(&ct).unwrap();
         let back: DmCiphertext = serde_json::from_str(&json).unwrap();
         let DmCiphertext::PreKey { sender, init, header, ciphertext } = back else { panic!() };
-        let mut b = Session::respond(&bob, &spk, None, &sender, &init).unwrap();
+        let mut b = Session::respond(&bob, &spk, None, &pqpk, &sender, &init).unwrap();
         assert_eq!(b.decrypt(&header, &ciphertext).unwrap(), b"json");
     }
 }

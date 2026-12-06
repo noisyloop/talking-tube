@@ -49,17 +49,19 @@ message? What does padding cost?
 
 ## Part 2: The Signal protocol (DMs)
 
-### Lab 3: X3DH by hand
+### Lab 3: PQXDH by hand
 
-Read `crates/tt-crypto/src/x3dh.rs`, then run:
+Read `crates/tt-crypto/src/pqxdh.rs`, then run:
 
 ```sh
-cargo test -p tt-crypto x3dh
+cargo test -p tt-crypto pqxdh
 ```
 
 - Draw the four DH operations: which key of Alice's meets which key of Bob's?
 - Which DH proves Alice's identity? Which proves Bob's? Which gives forward secrecy?
 - Why can Bob be offline when Alice starts the conversation?
+- The ML-KEM step proves nobody's identity. What does it add, and against
+  which attacker? (Hint: someone recording traffic today.)
 
 ### Lab 4: Watch the ratchet turn
 
@@ -109,7 +111,7 @@ line back and confirm the test passes.
 
 ### Lab 6: Break it on purpose (handshake)
 
-In `x3dh::initiate`, comment out `bundle.verify()?;` and run:
+In `pqxdh::initiate`, comment out `bundle.verify()?;` and run:
 
 ```sh
 cargo test -p tt-crypto tampered_bundle
@@ -280,8 +282,9 @@ Each of these is a good multi-evening project. Write tests first.
 2. **Zeroize secrets** with the `zeroize` crate. Which structs hold secrets?
 3. **Sealed sender** for DMs. Port the idea from Shadow's
    `transport/sealed_sender.py`. What does the relay stop learning?
-4. **PQXDH.** Add an ML-KEM prekey to the bundle and mix its shared secret
-   into `x3dh::kdf`. Read Signal's PQXDH spec first.
+4. **SPQR.** PQXDH protects the handshake; Signal's Sparse Post-Quantum
+   Ratchet keeps that protection for the rest of the conversation. Read the
+   spec and work out where KEM steps would go in `ratchet.rs`.
 5. **State resync.** Let a member who missed ops ask an admin for a fresh
    `CommunityState`. How do you stop a malicious admin lying about it?
 

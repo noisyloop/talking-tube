@@ -88,7 +88,7 @@ fn full_ad(ad: &[u8], header: &Header) -> Vec<u8> {
 }
 
 impl RatchetState {
-    /// Initiator side. `sk` comes from X3DH; `their_spk` is the responder's
+    /// Initiator side. `sk` comes from PQXDH; `their_spk` is the responder's
     /// signed prekey, which doubles as their first ratchet key.
     pub fn init_initiator(sk: &Key32, their_spk: &Key32) -> Result<Self, CryptoError> {
         let (dhs_priv, dhs_pub) = keys::generate_dh();
