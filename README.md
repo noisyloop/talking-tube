@@ -11,8 +11,10 @@ terminal app; attachments and the GUI aren't built yet. Mockup source:
 
 * Communities with channels, roles, invites, kicks and bans, like Discord, but
   no email, phone or login. Your identity is a key made on your device.
-* DMs use the Signal protocol (X3DH + Double Ratchet), ported from
-  [Shadow](https://github.com/noisyloop/Shadow) and hardened.
+* DMs use the Signal protocol (PQXDH + Double Ratchet), ported from
+  [Shadow](https://github.com/noisyloop/Shadow) and hardened. PQXDH adds a
+  post-quantum ML-KEM-1024 key to the handshake, so recorded traffic stays
+  safe from future quantum computers.
 * Channels use sender keys (like Signal groups). Keys rotate when someone leaves or is removed.
 * Disappearing messages per channel and per DM. The relay deletes the
   ciphertext at the same moment the clients delete the message.
@@ -62,7 +64,7 @@ rotation, plugins, DMs, edits, reactions and offline delivery.
 ## Reading order (for learning)
 
 1. `crates/tt-crypto/src/keys.rs`: the primitives, each a few lines.
-2. `x3dh.rs` → `ratchet.rs` → `session.rs`: the Signal protocol.
+2. `pqxdh.rs` → `ratchet.rs` → `session.rs`: the Signal protocol.
 3. `sender_keys.rs`: group encryption, and why it needs a signature.
 4. `crates/tt-core/src/community.rs`: roles and permissions as a pure state machine.
 5. `crates/tt-client/src/engine.rs`: how it all fits together.

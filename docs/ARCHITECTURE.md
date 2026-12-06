@@ -19,7 +19,7 @@ no username or password. A user is an Ed25519 device key. Anyone can run a relay
 | Crate | Purpose |
 |---|---|
 | `tt-core` | IDs, community state + permission rules, message history + disappearing logic. No crypto, no I/O. |
-| `tt-crypto` | X3DH, Double Ratchet, DM sessions, sender keys, padding, safety numbers |
+| `tt-crypto` | PQXDH, Double Ratchet, DM sessions, sender keys, padding, safety numbers |
 | `tt-proto` | Relay frames (`ClientFrame`/`RelayFrame`), encrypted payloads (`DmPayload`), invite links |
 | `tt-plugin` | `Plugin` trait + `Registry` |
 | `tt-relay` | The server (library + `tt-relay` binary) |
@@ -36,12 +36,14 @@ no username or password. A user is an Ed25519 device key. Anyone can run a relay
 
 ## Identity and login
 
-1. `tt init` makes an Ed25519 key (the identity) and an X25519 key (for X3DH),
+1. `tt init` makes an Ed25519 key (the identity) and an X25519 key (for PQXDH),
    with a certificate signing the second with the first.
 2. On connect the relay sends its URL and a random nonce. The client checks the
    URL is the one it dialed and signs both, so the signature is useless at any
    other relay. Behind a proxy, start the relay with `--public-url wss://…`.
-3. The client uploads its signed prekey and a batch of one-time prekeys.
+3. The client uploads its signed prekey, its signed last-resort ML-KEM prekey,
+   and batches of one-time prekeys of both kinds. The relay confirms with
+   `PrekeysStored`.
 
 ## Communities
 
@@ -115,7 +117,7 @@ See also [SECURITY.md](SECURITY.md) for the security review.
 
 ## Roadmap ideas
 
-1. PQXDH (post-quantum X3DH), then Signal's post-quantum ratchet.
+1. Signal's post-quantum ratchet (SPQR). PQXDH is done.
 2. Sealed sender for DMs (port from Shadow).
 3. MLS (`openmls`) for big channels: the relay's ordering is exactly what MLS needs.
 4. State resync and offline joins (an admin-signed snapshot left on the relay).

@@ -40,6 +40,61 @@ pub fn dh(private: &Key32, public: &Key32) -> Result<Key32, CryptoError> {
     Ok(shared.to_bytes())
 }
 
+/// Length of an ML-KEM-1024 seed, the form we store decapsulation keys in.
+pub const KEM_SEED_LEN: usize = 64;
+/// Length of an ML-KEM-1024 encapsulation (public) key.
+pub const KEM_PUBLIC_LEN: usize = 1568;
+/// Length of an ML-KEM-1024 ciphertext.
+pub const KEM_CIPHERTEXT_LEN: usize = 1568;
+
+/// A fresh ML-KEM-1024 key pair as (64-byte seed, encapsulation key).
+///
+/// The seed is FIPS 203's `(d, z)`: keeping it instead of the 3168-byte
+/// expanded decapsulation key is what the standard recommends.
+pub fn generate_kem() -> (Vec<u8>, Vec<u8>) {
+    let seed: [u8; KEM_SEED_LEN] = random_bytes();
+    let public = kem_public(&seed).expect("seed has the right length");
+    (seed.to_vec(), public)
+}
+
+fn kem_decapsulation_key(seed: &[u8]) -> Result<ml_kem::ml_kem_1024::DecapsulationKey, CryptoError> {
+    let seed = ml_kem::Seed::try_from(seed).map_err(|_| CryptoError::BadKey)?;
+    Ok(ml_kem::ml_kem_1024::DecapsulationKey::from_seed(seed))
+}
+
+pub fn kem_public(seed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    use ml_kem::KeyExport;
+    Ok(kem_decapsulation_key(seed)?.encapsulation_key().to_bytes().to_vec())
+}
+
+/// Encapsulates a fresh shared secret to `public`. Returns (ciphertext, secret).
+///
+/// Rejects keys that fail FIPS 203's input check (coefficients out of range),
+/// as well as keys of the wrong length.
+pub fn kem_encapsulate(public: &[u8]) -> Result<(Vec<u8>, Key32), CryptoError> {
+    let key = ml_kem::Key::<ml_kem::ml_kem_1024::EncapsulationKey>::try_from(public)
+        .map_err(|_| CryptoError::BadKey)?;
+    let ek = ml_kem::ml_kem_1024::EncapsulationKey::new(&key).map_err(|_| CryptoError::BadKey)?;
+    let m: [u8; 32] = random_bytes();
+    let (ct, ss) = ek.encapsulate_deterministic(&m.into());
+    Ok((ct.to_vec(), ss.into()))
+}
+
+/// Recovers the shared secret from a ciphertext.
+///
+/// ML-KEM uses implicit rejection: a tampered ciphertext doesn't fail here,
+/// it yields an unrelated secret, and the first AEAD decryption fails instead.
+pub fn kem_decapsulate(seed: &[u8], ciphertext: &[u8]) -> Result<Key32, CryptoError> {
+    use ml_kem::Decapsulate;
+    let ct = ml_kem::ml_kem_1024::Ciphertext::try_from(ciphertext).map_err(|_| CryptoError::BadKey)?;
+    Ok(kem_decapsulation_key(seed)?.decapsulate(&ct).into())
+}
+
+pub fn sha256(data: &[u8]) -> Key32 {
+    use sha2::Digest;
+    Sha256::digest(data).into()
+}
+
 pub fn hkdf(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) {
     Hkdf::<Sha256>::new(Some(salt), ikm)
         .expand(info, out)

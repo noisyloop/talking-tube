@@ -29,7 +29,8 @@ impl Client {
             engine
         });
         let c = Self { input, notices, task };
-        c.wait(|e| e.is_online()).await;
+        // Wait until others can reach us, not just until we're logged in.
+        c.wait(|e| e.is_online() && e.prekeys_stored()).await;
         c
     }
 
